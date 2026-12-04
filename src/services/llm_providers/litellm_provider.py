@@ -39,6 +39,9 @@ except ImportError:
         def log_debug(msg): print(f"[BinAssist] DEBUG: {msg}")
     log = MockLog()
 
+# Prefixes a LiteLLM proxy may use for Bedrock-backed model aliases
+BEDROCK_MODEL_PREFIXES = ('bedrock/', 'bedrock-', 'bedrock.')
+
 
 class LiteLLMProvider(OpenAIPlatformApiProvider):
     """
@@ -59,6 +62,10 @@ class LiteLLMProvider(OpenAIPlatformApiProvider):
         self.model = config.get('model', '')
         self.model_family = self._detect_model_family()
         self.is_bedrock = self._is_bedrock_model()
+        # Set once the backend rejects the temperature parameter for this model
+        self._omit_temperature = False
+        # Set once the backend asks for adaptive thinking instead of a token budget
+        self._use_adaptive_thinking = False
 
         # Don't require API key for LiteLLM (depends on proxy config)
         # Override the OpenAI validation temporarily
@@ -190,13 +197,15 @@ class LiteLLMProvider(OpenAIPlatformApiProvider):
         - bedrock/anthropic.claude-3-5-sonnet-20241022-v2:0 -> anthropic
         - bedrock-anthropic.claude-3-5-sonnet-20241022-v2:0 -> anthropic
         - bedrock-claude-sonnet-4-5 -> anthropic
+        - bedrock.anthropic.claude-opus-4-8 -> anthropic
+        - bedrock.openai.gpt-5.6-sol -> openai
         - bedrock/amazon.nova-pro-v1:0 -> amazon
         - bedrock/meta.llama3-70b-instruct-v1:0 -> meta
         - bedrock/gpt-oss-120b -> openai
         - claude-3-5-sonnet -> anthropic (non-Bedrock)
         - gpt-4o -> openai (non-Bedrock)
 
-        Note: LiteLLM may use 'bedrock/' or 'bedrock-' prefix depending on configuration.
+        Note: LiteLLM may use a 'bedrock/', 'bedrock-' or 'bedrock.' prefix depending on configuration.
         """
         model_lower = self.model.lower()
 
@@ -231,10 +240,53 @@ class LiteLLMProvider(OpenAIPlatformApiProvider):
         """
         Check if this is a Bedrock model.
 
-        Supports both 'bedrock/' and 'bedrock-' prefixes for LiteLLM compatibility.
+        Supports 'bedrock/', 'bedrock-' and 'bedrock.' prefixes, since the model
+        alias exposed by a LiteLLM proxy depends on how it was configured
+        (e.g. 'bedrock.anthropic.claude-opus-4-8').
         """
-        model_lower = self.model.lower()
-        return model_lower.startswith('bedrock/') or model_lower.startswith('bedrock-')
+        return self.model.lower().startswith(BEDROCK_MODEL_PREFIXES)
+
+    def _create_completion(self, completion_kwargs: Dict[str, Any]):
+        """
+        Call the chat completions endpoint, adapting parameters the model rejects.
+
+        Newer models return a 400 for parameters older ones required, and which
+        models do so is not discoverable up front:
+        - `temperature` is rejected outright (e.g. Claude Opus 4.7+, GPT-5/6 via Bedrock)
+        - `thinking.type.enabled` + budget_tokens is replaced by `thinking.type.adaptive`
+          + `output_config.effort` (e.g. Claude Opus 5.x)
+
+        Retry with the offending parameter fixed and remember it for this provider.
+        """
+        for _ in range(3):
+            if self._omit_temperature:
+                completion_kwargs.pop("temperature", None)
+            if self._use_adaptive_thinking:
+                self._apply_adaptive_thinking(completion_kwargs)
+            try:
+                return self._client.chat.completions.create(**completion_kwargs)
+            except openai.BadRequestError as e:
+                error_lower = str(e).lower()
+                thinking = (completion_kwargs.get("extra_body") or {}).get("thinking") or {}
+                if thinking.get("type") == "enabled" and "thinking.type.adaptive" in error_lower:
+                    log.log_warn(f"LiteLLM: Model '{self.model}' requires adaptive thinking, retrying")
+                    self._use_adaptive_thinking = True
+                elif "temperature" in completion_kwargs and "temperature" in error_lower:
+                    log.log_warn(f"LiteLLM: Model '{self.model}' rejected temperature, retrying without it")
+                    self._omit_temperature = True
+                else:
+                    raise
+        return self._client.chat.completions.create(**completion_kwargs)
+
+    def _apply_adaptive_thinking(self, completion_kwargs: Dict[str, Any]) -> None:
+        """Rewrite a budget-based thinking request into the adaptive form."""
+        extra_body = completion_kwargs.get("extra_body") or {}
+        if (extra_body.get("thinking") or {}).get("type") != "enabled":
+            return
+        extra_body["thinking"] = {"type": "adaptive"}
+        effort = ReasoningConfig.from_string(self.config.get('reasoning_effort', 'none')).get_effort_string()
+        if effort:
+            extra_body["output_config"] = {"effort": effort}
 
     def _prepare_completion_kwargs(self, request: ChatRequest) -> Dict[str, Any]:
         """
@@ -301,6 +353,15 @@ class LiteLLMProvider(OpenAIPlatformApiProvider):
                 from ..models.reasoning_models import ReasoningConfig
                 reasoning_config = ReasoningConfig.from_string(reasoning_effort_str)
                 budget_tokens = reasoning_config.get_anthropic_budget()
+                if budget_tokens:
+                    # Anthropic requires max_tokens > budget_tokens; small requests
+                    # (e.g. the connection test) would otherwise be rejected
+                    token_key = "max_completion_tokens" if "max_completion_tokens" in completion_kwargs else "max_tokens"
+                    if completion_kwargs[token_key] <= budget_tokens:
+                        completion_kwargs[token_key] = min(budget_tokens + completion_kwargs[token_key], self.max_tokens)
+                    if completion_kwargs[token_key] <= budget_tokens:
+                        budget_tokens = None
+                        log.log_warn("LiteLLM: max_tokens too small for a thinking budget, thinking disabled for this request")
                 if budget_tokens:
                     # Use extra_body to pass Anthropic-native parameters through the proxy
                     completion_kwargs["extra_body"] = completion_kwargs.get("extra_body", {})
@@ -413,7 +474,7 @@ class LiteLLMProvider(OpenAIPlatformApiProvider):
             completion_kwargs["stream"] = False
 
             # Make API call
-            response = self._client.chat.completions.create(**completion_kwargs)
+            response = self._create_completion(completion_kwargs)
 
             content, tool_calls, usage, finish_reason, native_content_for_response = (
                 self._normalize_nonstream_response(response)
@@ -595,7 +656,7 @@ class LiteLLMProvider(OpenAIPlatformApiProvider):
             completion_kwargs["stream_options"] = {"include_usage": True}
 
             # Make streaming API call
-            stream = self._client.chat.completions.create(**completion_kwargs)
+            stream = self._create_completion(completion_kwargs)
 
             accumulated_content = ""
             accumulated_reasoning = ""  # Track reasoning content for thinking-enabled models

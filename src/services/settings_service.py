@@ -349,8 +349,8 @@ class SettingsService:
         """
         model_lower = model.lower()
 
-        # Bedrock models: bedrock/<provider>.<model-name>
-        if model_lower.startswith('bedrock/'):
+        # Bedrock models: bedrock/<provider>.<model-name> (also 'bedrock-' / 'bedrock.' aliases)
+        if model_lower.startswith(('bedrock/', 'bedrock-', 'bedrock.')):
             if 'anthropic' in model_lower or 'claude' in model_lower:
                 return 'anthropic'
             elif 'amazon' in model_lower or 'nova' in model_lower:
@@ -361,6 +361,8 @@ class SettingsService:
                 return 'cohere'
             elif 'ai21' in model_lower:
                 return 'ai21'
+            elif 'gpt' in model_lower or 'openai' in model_lower:
+                return 'openai'
 
         # Non-Bedrock LiteLLM models
         if 'claude' in model_lower or 'anthropic' in model_lower:
@@ -376,7 +378,7 @@ class SettingsService:
 
     def _is_bedrock_model(self, model: str) -> bool:
         """Check if this is a Bedrock model"""
-        return model.startswith('bedrock/')
+        return model.lower().startswith(('bedrock/', 'bedrock-', 'bedrock.'))
 
     def add_llm_provider(self, name: str, model: str, url: str, max_tokens: int = 4096,
                         api_key: str = '', disable_tls: bool = False, provider_type: str = 'openai_platform',

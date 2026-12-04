@@ -589,7 +589,8 @@ class OpenAIPlatformApiProvider(BaseLLMProvider):
             test_request = ChatRequest(
                 messages=[ChatMessage(role=MessageRole.USER, content="Test message. Please respond with 'OK'.")],
                 model=self.model,
-                max_tokens=10,
+                # Some models (e.g. GPT-6 via Bedrock) reject very small output limits
+                max_tokens=256,
                 temperature=0.1
             )
             
