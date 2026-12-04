@@ -131,14 +131,9 @@ class AnthropicPlatformApiProvider(BaseLLMProvider):
             reasoning_effort = self.config.get('reasoning_effort', 'none')
             thinking_enabled = reasoning_effort and reasoning_effort != 'none'
 
-            # Anthropic doesn't allow both temperature and top_p
-            # When thinking is enabled, temperature must be 1
-            if thinking_enabled:
-                payload["temperature"] = 1
-            elif request.temperature is not None:
-                payload["temperature"] = request.temperature
-            elif request.top_p is not None:
-                payload["top_p"] = request.top_p
+            # Sampling parameters (temperature, top_p) are deliberately never sent.
+            # Current Claude models reject temperature outright, older ones require
+            # it unset (or 1) when thinking is on, and the defaults work for all.
 
             if system_message:
                 payload["system"] = system_message
@@ -280,14 +275,9 @@ class AnthropicPlatformApiProvider(BaseLLMProvider):
             reasoning_effort = self.config.get('reasoning_effort', 'none')
             thinking_enabled = reasoning_effort and reasoning_effort != 'none'
 
-            # Anthropic doesn't allow both temperature and top_p
-            # When thinking is enabled, temperature must be 1
-            if thinking_enabled:
-                payload["temperature"] = 1
-            elif request.temperature is not None:
-                payload["temperature"] = request.temperature
-            elif request.top_p is not None:
-                payload["top_p"] = request.top_p
+            # Sampling parameters (temperature, top_p) are deliberately never sent.
+            # Current Claude models reject temperature outright, older ones require
+            # it unset (or 1) when thinking is on, and the defaults work for all.
 
             if system_message:
                 payload["system"] = system_message

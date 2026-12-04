@@ -7,6 +7,7 @@ Handles AWS Bedrock and other providers via LiteLLM proxy
 
 import asyncio
 import json
+import re
 from typing import List, Dict, Any, Optional, Callable, AsyncGenerator
 
 try:
@@ -43,6 +44,10 @@ except ImportError:
 BEDROCK_MODEL_PREFIXES = ('bedrock/', 'bedrock-', 'bedrock.')
 
 
+# finish_reason values meaning the model or a safety filter declined to answer
+REFUSAL_FINISH_REASONS = ('content_filter', 'content_filtered', 'refusal')
+
+
 class LiteLLMProvider(OpenAIPlatformApiProvider):
     """
     LiteLLM provider for proxy access to AWS Bedrock and other models.
@@ -55,6 +60,11 @@ class LiteLLMProvider(OpenAIPlatformApiProvider):
     Extends OpenAIPlatformApiProvider since LiteLLM uses OpenAI-compatible API.
     """
 
+    # Parameter quirks learned from 400 responses, keyed by (url, model). A provider
+    # is created for every request, so these must outlive the instance or each
+    # request would repeat the rejected call before retrying.
+    _learned_quirks: Dict[tuple, set] = {}
+
     def __init__(self, config: Dict[str, Any]):
         """Initialize LiteLLM provider"""
         # Initialize attributes BEFORE parent init (parent may access them)
@@ -62,10 +72,16 @@ class LiteLLMProvider(OpenAIPlatformApiProvider):
         self.model = config.get('model', '')
         self.model_family = self._detect_model_family()
         self.is_bedrock = self._is_bedrock_model()
-        # Set once the backend rejects the temperature parameter for this model
-        self._omit_temperature = False
-        # Set once the backend asks for adaptive thinking instead of a token budget
-        self._use_adaptive_thinking = False
+        # Quirks already learned for this endpoint+model (see _learned_quirks)
+        self._quirk_key = (config.get('url', ''), self.model)
+        learned = self._learned_quirks.get(self._quirk_key, set())
+        # The backend wants adaptive thinking instead of a token budget
+        self._use_adaptive_thinking = 'adaptive_thinking' in learned
+        # The backend wants a reasoning object instead of reasoning_effort
+        self._use_reasoning_object = 'reasoning_object' in learned
+        # Apply what is already known about this model, so the first request
+        # does not have to fail before the right parameters are used
+        self._apply_known_model_quirks()
 
         # Don't require API key for LiteLLM (depends on proxy config)
         # Override the OpenAI validation temporarily
@@ -246,44 +262,97 @@ class LiteLLMProvider(OpenAIPlatformApiProvider):
         """
         return self.model.lower().startswith(BEDROCK_MODEL_PREFIXES)
 
+    def _claude_version(self) -> Optional[tuple]:
+        """
+        Parse (major, minor) from current-style Claude names such as
+        'claude-opus-4-8', 'claude-sonnet-5' or 'claude-haiku-4-5-20251001'.
+        Returns None for other models, including legacy 'claude-3-5-sonnet' names.
+        """
+        match = re.search(r'claude-(?:opus|sonnet|haiku)-(\d{1,2})(?:[-.](\d{1,2}))?(?!\d)', self.model.lower())
+        if not match:
+            return None
+        return int(match.group(1)), int(match.group(2) or 0)
+
+    def _apply_known_model_quirks(self) -> None:
+        """
+        Preset parameter quirks for model generations known to need them.
+        Anything not covered here is still learned from the first 400 response.
+        """
+        if self.model_family == 'anthropic':
+            version = self._claude_version()
+            # Claude 4.7 and later reject budget-based thinking
+            if version and version >= (4, 7):
+                self._use_adaptive_thinking = True
+        elif self.model_family == 'openai' and self.is_bedrock:
+            # OpenAI models on Bedrock reject reasoning_effort (with an error that
+            # does not name it) and take a reasoning object instead
+            self._use_reasoning_object = True
+
     def _create_completion(self, completion_kwargs: Dict[str, Any]):
         """
         Call the chat completions endpoint, adapting parameters the model rejects.
 
         Newer models return a 400 for parameters older ones required, and which
         models do so is not discoverable up front:
-        - `temperature` is rejected outright (e.g. Claude Opus 4.7+, GPT-5/6 via Bedrock)
         - `thinking.type.enabled` + budget_tokens is replaced by `thinking.type.adaptive`
           + `output_config.effort` (e.g. Claude Opus 5.x)
+        - `reasoning_effort` is rejected with a generic "request is not valid" error
+          by OpenAI models on Bedrock, which take a `reasoning: {effort}` object instead
 
-        Retry with the offending parameter fixed and remember it for this provider.
+        Retry with the offending parameter fixed. Once a request succeeds, remember
+        what it took for this endpoint and model, so later requests (and later
+        provider instances) skip the failed calls.
         """
-        for _ in range(3):
-            if self._omit_temperature:
-                completion_kwargs.pop("temperature", None)
+        tried = set()
+        while True:
             if self._use_adaptive_thinking:
                 self._apply_adaptive_thinking(completion_kwargs)
+            if self._use_reasoning_object:
+                self._apply_reasoning_object(completion_kwargs)
             try:
-                return self._client.chat.completions.create(**completion_kwargs)
+                response = self._client.chat.completions.create(**completion_kwargs)
             except openai.BadRequestError as e:
                 error_lower = str(e).lower()
                 thinking = (completion_kwargs.get("extra_body") or {}).get("thinking") or {}
                 if thinking.get("type") == "enabled" and "thinking.type.adaptive" in error_lower:
                     log.log_warn(f"LiteLLM: Model '{self.model}' requires adaptive thinking, retrying")
                     self._use_adaptive_thinking = True
-                elif "temperature" in completion_kwargs and "temperature" in error_lower:
-                    log.log_warn(f"LiteLLM: Model '{self.model}' rejected temperature, retrying without it")
-                    self._omit_temperature = True
+                    tried.add('adaptive_thinking')
+                elif "reasoning_effort" in completion_kwargs and "request is not valid" in error_lower:
+                    # The error does not name the parameter, so this is a best guess;
+                    # it is only remembered if the retry succeeds
+                    log.log_warn(f"LiteLLM: Model '{self.model}' rejected the request, retrying with a reasoning object instead of reasoning_effort")
+                    self._use_reasoning_object = True
+                    tried.add('reasoning_object')
                 else:
                     raise
-        return self._client.chat.completions.create(**completion_kwargs)
+                continue
+            if tried:
+                self._learned_quirks.setdefault(self._quirk_key, set()).update(tried)
+            return response
+
+    def _refusal_error(self, finish_reason: str) -> APIProviderError:
+        """Build the error shown when the model returns no answer because it declined."""
+        log.log_warn(f"LiteLLM: Model '{self.model}' declined the request (finish_reason={finish_reason})")
+        return APIProviderError(
+            f"{self.model} declined to answer this request (finish_reason={finish_reason}). "
+            "The model's safety filter blocked it and returned no content. "
+            "Try a different model for this request."
+        )
+
+    def _apply_reasoning_object(self, completion_kwargs: Dict[str, Any]) -> None:
+        """Send reasoning effort as `reasoning: {effort}` instead of `reasoning_effort`."""
+        effort = completion_kwargs.pop("reasoning_effort", None)
+        if effort:
+            completion_kwargs.setdefault("extra_body", {})["reasoning"] = {"effort": effort}
 
     def _apply_adaptive_thinking(self, completion_kwargs: Dict[str, Any]) -> None:
         """Rewrite a budget-based thinking request into the adaptive form."""
         extra_body = completion_kwargs.get("extra_body") or {}
         if (extra_body.get("thinking") or {}).get("type") != "enabled":
             return
-        extra_body["thinking"] = {"type": "adaptive"}
+        # Without display=summarized these models return empty thinking text
+        extra_body["thinking"] = {"type": "adaptive", "display": "summarized"}
         effort = ReasoningConfig.from_string(self.config.get('reasoning_effort', 'none')).get_effort_string()
         if effort:
             extra_body["output_config"] = {"effort": effort}
@@ -315,15 +384,9 @@ class LiteLLMProvider(OpenAIPlatformApiProvider):
                 request.max_tokens or self.max_tokens, self.max_tokens
             )
 
-            # Handle temperature
-            reasoning_effort_str = self.config.get('reasoning_effort', 'none')
-            thinking_enabled = reasoning_effort_str and reasoning_effort_str != 'none'
-
-            if thinking_enabled:
-                completion_kwargs["temperature"] = 1
-                log.log_debug("LiteLLM: Thinking/reasoning enabled, forcing temperature=1")
-            elif request.temperature is not None:
-                completion_kwargs["temperature"] = request.temperature
+        # Temperature is deliberately never sent. Current Claude and GPT models
+        # reject the parameter outright, older Claude models require it unset (or 1)
+        # when thinking is on, and every model has a sensible default without it.
 
         # Handle tools parameter
         # Get tools from request (may be None, [], or a list of tools)
@@ -353,6 +416,13 @@ class LiteLLMProvider(OpenAIPlatformApiProvider):
                 from ..models.reasoning_models import ReasoningConfig
                 reasoning_config = ReasoningConfig.from_string(reasoning_effort_str)
                 budget_tokens = reasoning_config.get_anthropic_budget()
+                if budget_tokens and self._use_adaptive_thinking:
+                    # Newer Claude models size their own thinking; effort is a hint
+                    completion_kwargs["extra_body"] = completion_kwargs.get("extra_body", {})
+                    completion_kwargs["extra_body"]["thinking"] = {"type": "enabled"}
+                    self._apply_adaptive_thinking(completion_kwargs)
+                    log.log_info(f"LiteLLM: Using adaptive thinking (effort={reasoning_effort_str}) for Anthropic model {self.model}")
+                    budget_tokens = None
                 if budget_tokens:
                     # Anthropic requires max_tokens > budget_tokens; small requests
                     # (e.g. the connection test) would otherwise be rejected
@@ -479,6 +549,8 @@ class LiteLLMProvider(OpenAIPlatformApiProvider):
             content, tool_calls, usage, finish_reason, native_content_for_response = (
                 self._normalize_nonstream_response(response)
             )
+            if finish_reason in REFUSAL_FINISH_REASONS and not content and not tool_calls:
+                raise self._refusal_error(finish_reason)
 
             # Call native message callback with actual response
             if native_message_callback:
@@ -538,6 +610,8 @@ class LiteLLMProvider(OpenAIPlatformApiProvider):
                 native_content=native_content_for_response if native_content_for_response else None
             )
 
+        except APIProviderError:
+            raise
         except openai.AuthenticationError as e:
             log.log_error(f"Authentication error: {e}")
             raise AuthenticationError(f"LiteLLM authentication failed: {e}")
@@ -716,6 +790,8 @@ class LiteLLMProvider(OpenAIPlatformApiProvider):
 
                     # Handle finish reason
                     if choice.finish_reason and not finished:
+                        if choice.finish_reason in REFUSAL_FINISH_REASONS and not accumulated_content:
+                            raise self._refusal_error(choice.finish_reason)
                         # Convert accumulated tool calls to ToolCall objects
                         final_tool_calls = []
                         for tool_index, tool_data in building_tool_calls.items():
@@ -797,6 +873,8 @@ class LiteLLMProvider(OpenAIPlatformApiProvider):
             except StopIteration:
                 pass
 
+        except APIProviderError:
+            raise
         except openai.AuthenticationError as e:
             log.log_error(f"Authentication error: {e}")
             raise AuthenticationError(f"LiteLLM authentication failed: {e}")

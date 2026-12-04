@@ -185,20 +185,11 @@ class OpenAIPlatformApiProvider(BaseLLMProvider):
             # Handle different token field names based on model type
             if self._is_reasoning_model():
                 completion_kwargs["max_completion_tokens"] = min(request.max_tokens or self.max_tokens, self.max_tokens)
-                # o* models don't support temperature parameter
             else:
                 completion_kwargs["max_tokens"] = min(request.max_tokens or self.max_tokens, self.max_tokens)
 
-                # Check if reasoning/thinking is enabled
-                reasoning_effort_str = self.config.get('reasoning_effort', 'none')
-                thinking_enabled = reasoning_effort_str and reasoning_effort_str != 'none'
-
-                # When thinking is enabled (e.g., Anthropic via LiteLLM), temperature must be 1
-                if thinking_enabled:
-                    completion_kwargs["temperature"] = 1
-                    log.log_debug("OpenAI: Thinking/reasoning enabled, forcing temperature=1")
-                elif request.temperature is not None:
-                    completion_kwargs["temperature"] = request.temperature
+            # Temperature is deliberately never sent: reasoning models and current
+            # GPT models reject it, and the default works for the rest.
 
             # Add reasoning effort if configured
             reasoning_effort_str = self.config.get('reasoning_effort', 'none')
@@ -339,20 +330,11 @@ class OpenAIPlatformApiProvider(BaseLLMProvider):
             # Handle different token field names based on model type
             if self._is_reasoning_model():
                 completion_kwargs["max_completion_tokens"] = min(request.max_tokens or self.max_tokens, self.max_tokens)
-                # o* models don't support temperature parameter
             else:
                 completion_kwargs["max_tokens"] = min(request.max_tokens or self.max_tokens, self.max_tokens)
 
-                # Check if reasoning/thinking is enabled
-                reasoning_effort_str = self.config.get('reasoning_effort', 'none')
-                thinking_enabled = reasoning_effort_str and reasoning_effort_str != 'none'
-
-                # When thinking is enabled (e.g., Anthropic via LiteLLM), temperature must be 1
-                if thinking_enabled:
-                    completion_kwargs["temperature"] = 1
-                    log.log_debug("OpenAI: Thinking/reasoning enabled, forcing temperature=1")
-                elif request.temperature is not None:
-                    completion_kwargs["temperature"] = request.temperature
+            # Temperature is deliberately never sent: reasoning models and current
+            # GPT models reject it, and the default works for the rest.
 
             # Add reasoning effort if configured (streaming)
             reasoning_effort_str = self.config.get('reasoning_effort', 'none')
@@ -590,8 +572,7 @@ class OpenAIPlatformApiProvider(BaseLLMProvider):
                 messages=[ChatMessage(role=MessageRole.USER, content="Test message. Please respond with 'OK'.")],
                 model=self.model,
                 # Some models (e.g. GPT-6 via Bedrock) reject very small output limits
-                max_tokens=256,
-                temperature=0.1
+                max_tokens=256
             )
             
             response = await self.chat_completion(test_request)
