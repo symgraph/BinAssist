@@ -94,6 +94,15 @@ class MCPClientService:
         self._lifecycle_lock = threading.Lock()
         self._connection_tasks: Dict[str, asyncio.Task] = {}
         self._shutdown_event = asyncio.Event()
+
+        # One long-lived event loop, on its own thread, owns every MCP connection.
+        # A connection only works on the loop that opened it, so connecting,
+        # tool calls, health checks and shutdown must all run there.
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._loop_thread: Optional[threading.Thread] = None
+        self._loop_lock = threading.Lock()
+        # Per-server signal that tells the task holding a connection to close it
+        self._connection_stops: Dict[str, asyncio.Event] = {}
         
         # Health monitoring
         self._last_health_check: Dict[str, float] = {}
@@ -329,6 +338,45 @@ class MCPClientService:
         with self._connection_lock:
             return {name: info.status for name, info in self._connections.items()}
     
+    def _ensure_loop(self) -> asyncio.AbstractEventLoop:
+        """Start the background event loop thread if it is not running."""
+        with self._loop_lock:
+            if self._loop is None or self._loop_thread is None or not self._loop_thread.is_alive():
+                loop = asyncio.new_event_loop()
+
+                def run_loop():
+                    asyncio.set_event_loop(loop)
+                    loop.run_forever()
+
+                thread = threading.Thread(target=run_loop, name="BinAssist-MCP", daemon=True)
+                thread.start()
+                self._loop = loop
+                self._loop_thread = thread
+            return self._loop
+
+    def _run_on_loop(self, coro, timeout: Optional[float] = None):
+        """Run a coroutine on the background loop from any thread and wait for it."""
+        future = asyncio.run_coroutine_threadsafe(coro, self._ensure_loop())
+        try:
+            return future.result(timeout=timeout)
+        except concurrent.futures.TimeoutError:
+            future.cancel()
+            raise
+
+    def _stop_loop(self) -> None:
+        """Stop the background event loop thread."""
+        with self._loop_lock:
+            loop, thread = self._loop, self._loop_thread
+            self._loop = None
+            self._loop_thread = None
+        if loop is None:
+            return
+        loop.call_soon_threadsafe(loop.stop)
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=5)
+            if not thread.is_alive():
+                loop.close()
+
     def initialize_connections(self) -> bool:
         """Initialize connections to all enabled servers."""
         with self._lifecycle_lock:
@@ -347,12 +395,10 @@ class MCPClientService:
                         log.log_error("Cannot initialize - failed to load configuration")
                         return False
                 
-                # Run async initialization in thread
-                with concurrent.futures.ThreadPoolExecutor() as executor:
-                    future = executor.submit(asyncio.run, self._initialize_connections_async())
-                    result = future.result(timeout=60)  # 60 second timeout
-                    self._lifecycle_initialized = result
-                    return result
+                # Connect on the long-lived loop so the connections stay open
+                result = self._run_on_loop(self._initialize_connections_async(), timeout=60)
+                self._lifecycle_initialized = result
+                return result
                     
             except Exception as e:
                 log.log_error(f"Failed to initialize connections: {e}")
@@ -362,6 +408,7 @@ class MCPClientService:
         """Initialize connections asynchronously."""
         try:
             log.log_info("Starting async connection initialization")
+            self._shutdown_event.clear()
             
             # Connect to all enabled servers
             tasks = []
@@ -389,59 +436,99 @@ class MCPClientService:
     
     async def _connect_server_async(self, server_config: MCPServerConfig) -> bool:
         """Connect to a specific server asynchronously."""
+        log.log_info(f"Connecting to server: {server_config.name}")
+
+        # The MCP transports must be opened and closed by the same task, so each
+        # connection lives inside its own task until it is told to stop.
+        await self._stop_connection(server_config.name)
+        ready = asyncio.get_running_loop().create_future()
+        stop = asyncio.Event()
+        self._connection_stops[server_config.name] = stop
+        task = asyncio.create_task(self._hold_connection(server_config, ready, stop))
+        self._connection_tasks[f"connection:{server_config.name}"] = task
+        return await ready
+
+    async def _hold_connection(self, server_config: MCPServerConfig, ready: asyncio.Future,
+                               stop: asyncio.Event) -> None:
+        """Open a connection, keep it open until `stop` is set, then close it."""
+        connection = MCPConnection(server_config)
         try:
-            log.log_info(f"Connecting to server: {server_config.name}")
-            
-            connection = MCPConnection(server_config)
-            success = await connection.connect()
-            
+            try:
+                success = await connection.connect()
+                if success:
+                    self._register_connection(server_config, connection)
+                    log.log_info(f"Connected to {server_config.name} with {len(connection.tools)} tools")
+                else:
+                    log.log_error(f"Failed to connect to {server_config.name}")
+            except Exception as e:
+                success = False
+                log.log_error(f"Error connecting to {server_config.name}: {e}")
+            if not ready.done():
+                ready.set_result(bool(success))
             if success:
-                with self._connection_lock:
-                    # Store managed connection
-                    self._managed_connections[server_config.name] = connection
-                    
-                    # Convert tools and resources to our format
-                    mcp_tools = {}
-                    for tool_name, tool_obj in connection.tools.items():
-                        mcp_tool = MCPTool(
-                            name=tool_name,
-                            description=getattr(tool_obj, 'description', ''),
-                            schema=getattr(tool_obj, 'schema', {}),
-                            server_name=server_config.name
-                        )
-                        mcp_tools[tool_name] = mcp_tool
-                    
-                    mcp_resources = {}
-                    for res_uri, res_obj in connection.resources.items():
-                        mcp_resource = MCPResource(
-                            uri=res_uri,
-                            name=getattr(res_obj, 'name', res_uri),
-                            description=getattr(res_obj, 'description', None),
-                            mime_type=getattr(res_obj, 'mime_type', None),
-                            server_name=server_config.name
-                        )
-                        mcp_resources[res_uri] = mcp_resource
-                    
-                    # Create connection info
-                    connection_info = MCPConnectionInfo(
-                        server_config=server_config,
-                        status=MCPConnectionStatus.CONNECTED,
-                        tools=mcp_tools,
-                        resources=mcp_resources,
-                        error_message=None
-                    )
-                    self._connections[server_config.name] = connection_info
-                
-                log.log_info(f"Connected to {server_config.name} with {len(connection.tools)} tools")
-                return True
-            else:
-                log.log_error(f"Failed to connect to {server_config.name}")
-                return False
-                
-        except Exception as e:
-            log.log_error(f"Error connecting to {server_config.name}: {e}")
-            return False
-    
+                await stop.wait()
+        finally:
+            if not ready.done():
+                ready.set_result(False)
+            try:
+                await connection.disconnect()
+            except Exception as e:
+                log.log_warn(f"Error disconnecting from {server_config.name}: {e}")
+            with self._connection_lock:
+                if self._managed_connections.get(server_config.name) is connection:
+                    del self._managed_connections[server_config.name]
+
+    async def _stop_connection(self, server_name: str) -> None:
+        """Close the connection to a server, if one is open, and wait for it."""
+        stop = self._connection_stops.pop(server_name, None)
+        task = self._connection_tasks.pop(f"connection:{server_name}", None)
+        if stop is not None:
+            stop.set()
+        if task is not None and task is not asyncio.current_task():
+            try:
+                await asyncio.wait_for(task, timeout=10)
+            except Exception:
+                pass
+
+    def _register_connection(self, server_config: MCPServerConfig, connection: MCPConnection) -> None:
+        """Record a connected server and its tools and resources."""
+        with self._connection_lock:
+            # Store managed connection
+            self._managed_connections[server_config.name] = connection
+
+            # Convert tools and resources to our format
+            mcp_tools = {}
+            for tool_name, tool_obj in connection.tools.items():
+                mcp_tool = MCPTool(
+                    name=tool_name,
+                    description=getattr(tool_obj, 'description', ''),
+                    schema=getattr(tool_obj, 'schema', {}),
+                    server_name=server_config.name
+                )
+                mcp_tools[tool_name] = mcp_tool
+
+            mcp_resources = {}
+            for res_uri, res_obj in connection.resources.items():
+                mcp_resource = MCPResource(
+                    uri=res_uri,
+                    name=getattr(res_obj, 'name', res_uri),
+                    description=getattr(res_obj, 'description', None),
+                    mime_type=getattr(res_obj, 'mime_type', None),
+                    server_name=server_config.name
+                )
+                mcp_resources[res_uri] = mcp_resource
+
+            # Create connection info
+            connection_info = MCPConnectionInfo(
+                server_config=server_config,
+                status=MCPConnectionStatus.CONNECTED,
+                tools=mcp_tools,
+                resources=mcp_resources,
+                error_message=None
+            )
+            self._connections[server_config.name] = connection_info
+
+
     # ===================================================================
     # Tool Discovery and Execution
     # ===================================================================
@@ -522,10 +609,14 @@ class MCPClientService:
             
             connection = self._managed_connections[server_name]
             
-            # Execute tool using thread executor
-            with concurrent.futures.ThreadPoolExecutor() as executor:
-                future = executor.submit(asyncio.run, self._execute_tool_async(connection, request))
-                result = future.result(timeout=request.timeout)
+            # Execute on the loop that owns the connection
+            try:
+                result = self._run_on_loop(self._execute_tool_async(connection, request), timeout=request.timeout)
+            except concurrent.futures.TimeoutError:
+                raise MCPToolError(
+                    f"Tool '{request.tool_name}' got no response from MCP server '{server_name}' "
+                    f"within {request.timeout:.0f}s. Check that the server is still running."
+                )
             
             execution_time = time.time() - start_time
             log.log_info(f"Tool '{request.tool_name}' executed successfully in {execution_time:.2f}s")
@@ -663,13 +754,9 @@ class MCPClientService:
             if server_name in self._connections:
                 self._connections[server_name].status = MCPConnectionStatus.FAILED
             
-            # Clean up failed connection
-            if server_name in self._managed_connections:
-                try:
-                    await self._managed_connections[server_name].disconnect()
-                except:
-                    pass  # Ignore disconnect errors
-                del self._managed_connections[server_name]
+            # Clean up failed connection (closed by the task that holds it)
+            await self._stop_connection(server_name)
+            self._managed_connections.pop(server_name, None)
         
         # Attempt reconnection
         if self._config:
@@ -759,19 +846,26 @@ class MCPClientService:
         log.log_info("Shutting down MCP client service")
         
         try:
-            with concurrent.futures.ThreadPoolExecutor() as executor:
-                future = executor.submit(asyncio.run, self._shutdown_async())
-                future.result(timeout=10)  # 10 second timeout
+            if self._loop is not None:
+                self._run_on_loop(self._shutdown_async(), timeout=15)
+            else:
+                self._lifecycle_initialized = False
         except Exception as e:
             log.log_error(f"Error during shutdown: {e}")
+        finally:
+            self._stop_loop()
     
     async def _shutdown_async(self) -> None:
         """Shutdown asynchronously."""
         # Signal shutdown
         self._shutdown_event.set()
         
+        # Close every connection from the task that opened it
+        for server_name in list(self._connection_stops):
+            await self._stop_connection(server_name)
+
         # Cancel background tasks
-        for task_name, task in self._connection_tasks.items():
+        for task_name, task in list(self._connection_tasks.items()):
             if not task.done():
                 task.cancel()
                 try:
