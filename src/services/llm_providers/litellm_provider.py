@@ -327,6 +327,15 @@ class LiteLLMProvider(OpenAIPlatformApiProvider):
                 else:
                     raise
                 continue
+            except openai.APIStatusError as e:
+                # A refusal can also surface as a 500: the proxy fails to parse a
+                # finish_reason it does not know (e.g. 'content_filtered')
+                error_text = str(e)
+                if "finish_reason" in error_text:
+                    for reason in sorted(REFUSAL_FINISH_REASONS, key=len, reverse=True):
+                        if f"input_value='{reason}'" in error_text or f"input_value=\\'{reason}\\'" in error_text:
+                            raise self._refusal_error(reason) from e
+                raise
             if tried:
                 self._learned_quirks.setdefault(self._quirk_key, set()).update(tried)
             return response

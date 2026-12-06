@@ -1184,33 +1184,24 @@ Analyze the specific instruction/line of code below. Provide a detailed explanat
                             cleaned_lines.append(line)
                     assistant_content = '\n'.join(cleaned_lines).strip()
             
-            # Build the assistant message with tool calls in Anthropic format
-            # For Anthropic, tool calls are embedded in the content as tool_use blocks
-            assistant_content_blocks = []
-            
-            # Add text content if any
-            if assistant_content.strip():
-                assistant_content_blocks.append({
-                    "type": "text",
-                    "text": assistant_content
-                })
-            
-            # Add tool use blocks for each tool call
-            for tool_call in tool_calls:
-                tool_use_block = {
-                    "type": "tool_use",
-                    "id": tool_call.id,
-                    "name": tool_call.name,
-                    "input": tool_call.arguments if tool_call.arguments else {}
-                }
-                assistant_content_blocks.append(tool_use_block)
-            
-            # Create assistant message with content blocks
+            # Store the tool calls in provider-neutral form. Each provider's
+            # _prepare_messages turns them into its own wire format (OpenAI
+            # `tool_calls`, Anthropic `tool_use` blocks, ...). Anthropic-style
+            # content blocks here break every OpenAI-format backend: the tool
+            # result that follows then has no matching tool call.
             assistant_message = {
                 "role": "assistant",
-                "content": assistant_content_blocks
+                "content": assistant_content.strip(),
+                "tool_calls": [
+                    {
+                        "id": tool_call.id,
+                        "name": tool_call.name,
+                        "arguments": tool_call.arguments if tool_call.arguments else {}
+                    }
+                    for tool_call in tool_calls
+                ]
             }
-            
+
             # Add to conversation history
             self._conversation_history.append(assistant_message)
             log.log_info(f"Added assistant message with {len(tool_calls)} tool calls to conversation history")
